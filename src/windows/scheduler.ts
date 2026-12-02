@@ -1,4 +1,4 @@
-import { ProviderFailure, WINDOW_MS, type ActiveWindow, type InactiveWindow, type Provider, type ResetCandidate, type ResetActivationResult, type WindowStatus } from "./provider";
+import { ProviderFailure, WINDOW_MS, WINDOW_SAMPLE_INTERVAL_MS, type ActiveWindow, type InactiveWindow, type Provider, type ResetCandidate, type ResetActivationResult, type WindowStatus } from "./provider";
 import type { StateStore } from "./store";
 
 const CHECK_INTERVAL_MS = 60_000;
@@ -8,6 +8,7 @@ export type SchedulerLog = (provider: string, outcome: string) => void;
 
 export class Scheduler {
   private readonly providers: Map<string, Provider>;
+  private readonly zeroUsageSamples = new Map<string, { resetsAt: number; checkedAt: number }>();
   private readonly inFlightChecks = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -70,8 +71,17 @@ export class Scheduler {
 
     switch (status.kind) {
       case "active":
-        if (status.resetsAt > this.now()) this.recordCountdown(id, status);
-        else this.recordOutcome(id, "inactive-state-unavailable");
+        if (status.resetsAt > this.now()) {
+          if (this.recordCountdown(id, status)) return;
+          const account = status.account;
+          if (account?.probeFullWindow) {
+            await this.activateAfterReset(provider, {
+              kind: "reset-candidate", accountKey: account.key, checkedAt: account.checkedAt,
+            });
+            return;
+          }
+        }
+        this.recordOutcome(id, "inactive-state-unavailable");
         return;
       case "unknown":
         this.recordOutcome(id, status.reason);
@@ -167,20 +177,28 @@ export class Scheduler {
     }
   }
 
-  private recordCountdown(id: string, status: ActiveWindow): void {
+  private recordCountdown(id: string, status: ActiveWindow): boolean {
     if (status.cycleId && this.store.verify(id, status.cycleId)) {
       this.log(id, "countdown-verified");
     }
     if (status.account) {
       const { key, checkedAt, usageObserved } = status.account;
+      if (usageObserved) this.zeroUsageSamples.delete(key);
+      else {
+        // A zero-usage timer must hold still across fresh readings before it can verify a send.
+        const previous = this.zeroUsageSamples.get(key);
+        if (!previous || previous.resetsAt !== status.resetsAt) {
+          this.zeroUsageSamples.set(key, { resetsAt: status.resetsAt, checkedAt });
+          return false;
+        }
+        if (checkedAt - previous.checkedAt < WINDOW_SAMPLE_INTERVAL_MS) return false;
+      }
       const countdown = this.store.observeActiveReset(key, status.resetsAt, checkedAt, usageObserved);
       if (countdown === "verified") this.log(id, "countdown-verified");
-      if (countdown === "unconfirmed") {
-        this.recordOutcome(id, "inactive-state-unavailable");
-        return;
-      }
+      if (countdown === "unconfirmed") return false;
     }
     this.recordOutcome(id, "active");
+    return true;
   }
 
   private recordOutcome(id: string, outcome: string): void {

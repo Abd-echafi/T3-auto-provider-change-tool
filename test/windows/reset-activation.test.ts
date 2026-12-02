@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activateCodexReset } from '@/windows/codex-activation';
-import { WINDOW_MS } from '@/windows/provider';
+import { WINDOW_MS, WINDOW_SAMPLE_INTERVAL_MS } from '@/windows/provider';
 import { Scheduler } from '@/windows/scheduler';
 import { StateStore } from '@/windows/store';
 import { codexAccountKey, T3WindowSource, type T3Provider } from '@/windows/t3-provider';
@@ -45,6 +45,12 @@ function sent(): unknown[] {
   }
 }
 
+function probe(account: string, reset: number, claim: () => boolean) {
+  let probeClock = clock;
+  return activateCodexReset({ binary, home: directory }, directory, account, reset, claim,
+    () => probeClock, async delay => { probeClock += delay; });
+}
+
 const snapshots = { resetsAt: resetAt, usedPercent: 9 };
 function harness() {
   const snapshot = { ...snapshots, weekly: 5, checkedAt: () => clock };
@@ -68,7 +74,7 @@ function harness() {
     getConfig: async () => ({ providers: read() }),
   };
   const source = new T3WindowSource(() => client, 60_000, () => clock, (_id, account, reset, claim) =>
-    activateCodexReset({ binary, home: directory }, directory, account, reset, claim, () => clock));
+    probe(account, reset, claim));
   const scheduler = () => new Scheduler(['first', 'alias'].map(id => source.provider(id)), state,
     (id, outcome) => outcomeLog.push(`${id}:${outcome}`), () => clock);
   return { snapshot, scheduler };
@@ -85,7 +91,8 @@ test('uses a fresh observed reset, sends Hello through App Server once across al
 
   clock = resetAt + 1000;
   snapshot.usedPercent = 0;
-  mode('normal');
+  snapshot.resetsAt = clock + WINDOW_MS;
+  mode('rolling');
   const resumed = scheduler();
   await Promise.all([resumed.check(), resumed.check('first'), resumed.check('alias')]);
   expect(sent()).toEqual([[{ type: 'text', text: 'Hello', text_elements: [] }]]);
@@ -93,9 +100,17 @@ test('uses a fresh observed reset, sends Hello through App Server once across al
 
   await resumed.check();
   expect(sent()).toHaveLength(1);
+  clock += WINDOW_SAMPLE_INTERVAL_MS;
   snapshot.resetsAt = clock + WINDOW_MS;
-  // A greeting can start a countdown before usage rounds above zero.
-  snapshot.usedPercent = 0;
+  await resumed.check();
+  expect(outcomeLog.some(entry => entry.endsWith(':countdown-verified'))).toBe(false);
+
+  // A greeting can start a fixed countdown before usage rounds above zero.
+  clock += WINDOW_SAMPLE_INTERVAL_MS;
+  snapshot.resetsAt = resetAt + 1000 + WINDOW_MS;
+  await resumed.check();
+  expect(outcomeLog.some(entry => entry.endsWith(':countdown-verified'))).toBe(false);
+  clock += WINDOW_SAMPLE_INTERVAL_MS;
   await resumed.check();
   expect(outcomeLog.filter(entry => entry.endsWith(':countdown-verified'))).toHaveLength(1);
   await resumed.check();
@@ -133,7 +148,7 @@ test('skips unknown reset history, stale snapshots, and exhausted T3 weekly quot
 test('direct preflight skips newer countdowns, ineligible quotas, and mismatched accounts before claiming', async () => {
   clock = resetAt + 1000;
   const claim = mock(() => true);
-  const activate = () => activateCodexReset({ binary, home: directory }, directory, accountKey, resetAt, claim, () => clock);
+  const activate = () => probe(accountKey, resetAt, claim);
   for (const [scenario, expected] of [
     ['started-elsewhere', 'countdown-already-active'],
     ['weekly-exhausted', 'quota-blocked'],

@@ -1,13 +1,14 @@
 import { createInterface } from 'node:readline';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { WINDOW_MS, WINDOW_SAMPLE_INTERVAL_MS } from '@/windows/provider';
 
 const home = process.env.CODEX_HOME!;
 const settings = JSON.parse(readFileSync(join(home, 'fixture.json'), 'utf8'));
 const { now, mode } = settings;
 const send = (frame: object) => console.log(JSON.stringify(frame));
 let initialized = false;
-let quotaChecked = false;
+let quotaReads = 0;
 
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -29,7 +30,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case 'account/rateLimits/read':
       if (params.excludeResetCreditDetails !== true) process.exit(4);
-      quotaChecked = true;
+      const sampleOffset = quotaReads++ * WINDOW_SAMPLE_INTERVAL_MS;
       result = {
         accountId: mode === 'wrong-account' ? 'another-workspace' : 'workspace',
         ordinaryUsageAllowed: mode !== 'no-included-quota',
@@ -38,14 +39,15 @@ for await (const line of createInterface({ input: process.stdin })) {
           primary: {
             windowDurationMins: 300,
             usedPercent: 0,
-            resetsAt: mode === 'started-elsewhere' ? (now + 5 * 3_600_000) / 1000 : (now - 1000) / 1000,
+            resetsAt: mode === 'rolling' ? (now + WINDOW_MS + sampleOffset) / 1000
+              : mode === 'started-elsewhere' ? (now + WINDOW_MS) / 1000 : (now - 1000) / 1000,
           },
           secondary: { windowDurationMins: 10_080, usedPercent: mode === 'weekly-exhausted' ? 100 : 10 },
         },
       };
       break;
     case 'turn/start':
-      if (!quotaChecked || params.threadId !== 'thread' || params.serviceTierForTurn !== 'default') process.exit(5);
+      if (quotaReads < (mode === 'rolling' ? 2 : 1) || params.threadId !== 'thread' || params.serviceTierForTurn !== 'default') process.exit(5);
       appendFileSync(join(home, 'sent.jsonl'), JSON.stringify(params.input) + '\n');
       if (mode === 'connection-lost') process.exit(6);
       send({ id, result: { turn: { id: 'turn' } } });

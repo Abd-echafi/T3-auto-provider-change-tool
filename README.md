@@ -124,10 +124,11 @@ live T3 state without sending recovery commands or updating recovery history.
 The optional monitor checks each selected T3 Codex account once a minute.
 Enable `activateOnReset` to send one `Hello` via the supported Codex App
 Server after a previously observed five-hour window resets. The monitor
-requires a fresh post-reset report with zero five-hour usage, no future
-five-hour reset timestamp, and weekly quota remaining. It checks account
-identity and included quota again through the matching T3 Codex profile
-immediately before submitting an ephemeral turn.
+requires a fresh post-reset report with zero five-hour usage and weekly
+quota remaining. It checks account identity and included quota again via
+the matching T3 Codex profile before submitting an ephemeral turn. If Codex
+reports a full five hours remaining, two reads must show the reset timestamp
+moving forward with the clock before a send is eligible.
 
 Activation is best effort. Another client can start the window between the
 final quota read and the send. SQLite saves the previously observed reset
@@ -135,7 +136,7 @@ and claims one attempt per account and reset before submitting the turn.
 Aliases for the same Codex account and workspace share that claim. A
 disconnect or error after claiming does not cause a resend. The monitor
 logs `countdown-verified` when a later check observes the new countdown.
-Zero usage with a future reset timestamp is ambiguous and is skipped.
+A fixed future reset timestamp blocks a send, even at zero usage.
 
 Install Bun, run `bun install --frozen-lockfile`, and create a private token
 file. Use an absolute path for the token file in the config.

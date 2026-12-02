@@ -1,6 +1,6 @@
 import type { ProviderSnapshot as T3Provider } from '@/protocol.ts';
 import { createHash } from 'node:crypto';
-import { ProviderFailure, WINDOW_MINUTES, type Provider, type ResetActivator, type WindowStatus } from './provider';
+import { ProviderFailure, WINDOW_MINUTES, showsFullWindow, type Provider, type ResetActivator, type WindowStatus } from './provider';
 
 export const WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 
@@ -41,14 +41,15 @@ export function readCodexWindow(provider: T3Provider | undefined, now: number, m
     ? codexAccountKey(provider.auth.email, provider.auth.workspaceId)
     : undefined;
   const usageObserved = window.usedPercent > 0 && window.usedPercent <= 100;
+  const [weekly, duplicateWeekly] = limits.windows.filter(window => window.windowDurationMins === WEEKLY_WINDOW_MINUTES);
+  const hasWeeklyQuota = weekly && !duplicateWeekly && weekly.usedPercent >= 0 && weekly.usedPercent < 100;
   if (resetsAt > now && accountKey && (usageObserved || window.usedPercent === 0)) {
-    return { kind: 'active', resetsAt, account: { key: accountKey, checkedAt, usageObserved } };
+    const probeFullWindow = !usageObserved && Boolean(hasWeeklyQuota) && showsFullWindow(resetsAt, checkedAt);
+    return { kind: 'active', resetsAt, account: { key: accountKey, checkedAt, usageObserved, probeFullWindow } };
   }
   if (resetsAt > now && usageObserved) return { kind: 'active', resetsAt };
 
-  const [weekly, duplicateWeekly] = limits.windows.filter(window => window.windowDurationMins === WEEKLY_WINDOW_MINUTES);
-  if (accountKey && window.usedPercent === 0 && (window.resetsAt == null || resetsAt <= now) &&
-      weekly && !duplicateWeekly && weekly.usedPercent >= 0 && weekly.usedPercent < 100) {
+  if (accountKey && window.usedPercent === 0 && hasWeeklyQuota && (window.resetsAt == null || resetsAt <= now)) {
     return { kind: 'reset-candidate', accountKey, checkedAt };
   }
   return { kind: 'unknown', reason: 'inactive-state-unavailable' };

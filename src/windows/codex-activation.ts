@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { ProviderFailure, WINDOW_MINUTES, WINDOW_MS, type ResetActivationResult } from './provider';
+import { ProviderFailure, WINDOW_MINUTES, WINDOW_MS, WINDOW_SAMPLE_INTERVAL_MS, showsFullWindow, type ResetActivationResult } from './provider';
 import { codexAccountKey, WEEKLY_WINDOW_MINUTES } from './t3-provider';
 
 type JsonObject = Record<string, unknown>;
@@ -60,23 +60,31 @@ function rpcFailure(error: JsonObject): ProviderFailure {
   return new ProviderFailure('unavailable');
 }
 
-function checkQuota(usage: JsonObject, now: number): 'countdown-already-active' | 'quota-blocked' | undefined {
+type QuotaCheck =
+  | { kind: 'eligible' | 'countdown-already-active' | 'quota-blocked' }
+  | { kind: 'full-window'; resetsAt: number };
+
+function checkQuota(usage: JsonObject, checkedAt: number): QuotaCheck {
   const bucket = record(record(usage.rateLimitsByLimitId)?.codex ?? usage.rateLimits);
-  if (bucket?.limitId !== 'codex') return 'quota-blocked';
+  if (bucket?.limitId !== 'codex') return { kind: 'quota-blocked' };
   const windows = [record(bucket.primary), record(bucket.secondary)];
   const session = windows.find(window => window?.windowDurationMins === WINDOW_MINUTES);
   const weekly = windows.find(window => window?.windowDurationMins === WEEKLY_WINDOW_MINUTES);
-  if (!session || !weekly) return 'quota-blocked';
+  if (!session || !weekly) return { kind: 'quota-blocked' };
+
   const reset = session.resetsAt;
-  if (typeof reset === 'number' && Number.isSafeInteger(reset * 1000) && reset * 1000 > now) {
-    return 'countdown-already-active';
+  const resetsAt = typeof reset === 'number' && Number.isSafeInteger(reset * 1000) ? reset * 1000 : undefined;
+  const hasFutureReset = resetsAt !== undefined && resetsAt > checkedAt;
+  if (hasFutureReset && (session.usedPercent !== 0 || !showsFullWindow(resetsAt, checkedAt))) {
+    return { kind: 'countdown-already-active' };
   }
-  if ((reset !== null && (typeof reset !== 'number' || !Number.isSafeInteger(reset * 1000))) ||
-      usage.ordinaryUsageAllowed !== true || bucket.rateLimitReachedType != null || bucket.spendControlReached === true ||
-      session.usedPercent !== 0 || typeof weekly.usedPercent !== 'number' ||
-      !Number.isFinite(weekly.usedPercent) || weekly.usedPercent < 0 || weekly.usedPercent >= 100) {
-    return 'quota-blocked';
+  if ((reset !== null && resetsAt === undefined) || usage.ordinaryUsageAllowed !== true ||
+      bucket.rateLimitReachedType != null || bucket.spendControlReached === true || session.usedPercent !== 0 ||
+      typeof weekly.usedPercent !== 'number' || !Number.isFinite(weekly.usedPercent) ||
+      weekly.usedPercent < 0 || weekly.usedPercent >= 100) {
+    return { kind: 'quota-blocked' };
   }
+  return hasFutureReset ? { kind: 'full-window', resetsAt } : { kind: 'eligible' };
 }
 
 export async function activateCodexReset(
@@ -86,6 +94,7 @@ export async function activateCodexReset(
   resetAt: number,
   claim: () => boolean,
   now = Date.now,
+  wait = (ms: number) => Bun.sleep(ms),
 ): Promise<ResetActivationResult> {
   const child = Bun.spawn([
     profile.binary, 'app-server', '--listen', 'stdio://',
@@ -131,12 +140,29 @@ export async function activateCodexReset(
     const threadId = record(thread)?.id;
     if (typeof threadId !== 'string') throw new ProviderFailure('unavailable');
 
-    const usage = await request('account/rateLimits/read', { excludeResetCreditDetails: true });
-    if (codexAccountKey(account.email, usage.accountId) !== accountKey) throw new ProviderFailure('authentication');
-    const checkedAt = now();
+    async function readQuota() {
+      const usage = await request('account/rateLimits/read', { excludeResetCreditDetails: true });
+      if (codexAccountKey(account?.email, usage.accountId) !== accountKey) throw new ProviderFailure('authentication');
+      const checkedAt = now();
+      return { checkedAt, quota: checkQuota(usage, checkedAt) };
+    }
+
+    const first = await readQuota();
+    if (first.quota.kind === 'quota-blocked' || first.quota.kind === 'countdown-already-active') return first.quota.kind;
+    let checkedAt = first.checkedAt;
+    if (first.quota.kind === 'full-window') {
+      await wait(WINDOW_SAMPLE_INTERVAL_MS);
+      const next = await readQuota();
+      if (next.quota.kind === 'quota-blocked') return 'quota-blocked';
+      checkedAt = next.checkedAt;
+      const elapsed = checkedAt - first.checkedAt;
+      if (next.quota.kind !== 'full-window' || next.quota.resetsAt <= first.quota.resetsAt ||
+          elapsed < WINDOW_SAMPLE_INTERVAL_MS ||
+          Math.abs(next.quota.resetsAt - first.quota.resetsAt - elapsed) > 2000) {
+        return 'countdown-already-active';
+      }
+    }
     if (checkedAt < resetAt || checkedAt - resetAt >= WINDOW_MS) return 'quota-blocked';
-    const blocked = checkQuota(usage, checkedAt);
-    if (blocked) return blocked;
     if (!claim()) return 'already-attempted';
 
     const { turn } = await request('turn/start', {
