@@ -119,6 +119,75 @@ Project and thread filters are combined when both are supplied.
 live T3 state without sending recovery commands or updating recovery history.
 `pythonCommand` optionally overrides the Python executable used for lock probes.
 
+## Codex five-hour window activation
+
+The optional monitor checks each selected T3 Codex account once a minute.
+Enable `activateOnReset` to send one `Hello` via the supported Codex App
+Server after a previously observed five-hour window resets. The monitor
+requires a fresh post-reset report with zero five-hour usage, no future
+five-hour reset timestamp, and weekly quota remaining. It checks account
+identity and included quota again through the matching T3 Codex profile
+immediately before submitting an ephemeral turn.
+
+Activation is best effort. Another client can start the window between the
+final quota read and the send. SQLite saves the previously observed reset
+and claims one attempt per account and reset before submitting the turn.
+Aliases for the same Codex account and workspace share that claim. A
+disconnect or error after claiming does not cause a resend. The monitor
+logs `countdown-verified` when a later check observes the new countdown.
+Zero usage with a future reset timestamp is ambiguous and is skipped.
+
+Install Bun, run `bun install --frozen-lockfile`, and create a private token
+file. Use an absolute path for the token file in the config.
+
+```sh
+umask 077
+openssl rand -hex 32 > "$HOME/.config/t3-account-failover/window-webhook-token"
+```
+
+Add this entry to the existing `config.json`, using the instance IDs shown by
+`doctor`. Remove an ID or disable the provider in T3 to stop monitoring that
+instance. Set `codexWindows` to `null` to turn the feature off.
+
+```json
+{
+  "codexWindows": {
+    "providerIds": ["codex", "codex_codex_2"],
+    "webhookPort": 3030,
+    "webhookTokenFile": "/absolute/path/to/window-webhook-token",
+    "activateOnReset": true,
+    "codexBinary": "/absolute/path/to/codex"
+  }
+}
+```
+
+Omit `activateOnReset` or set it to `false` for monitoring only. You can omit
+`codexBinary` if `codex` is already on the watcher's PATH. The monitor
+uses each account's configured shadow home when present.
+
+Run `bun bin/t3-failover.ts watch` to run both features in the foreground.
+For continuous operation on macOS, use
+`bun bin/t3-failover.ts service-install` so the LaunchAgent uses Bun.
+After upgrading an existing installation to the TypeScript entry point, run
+`service-uninstall` followed by `service-install`. Both use Bun and preserve
+the config and state. T3 must be running
+and the Mac must be awake. Dry runs and one-shot failover checks skip the
+monitor.
+
+Send an authenticated `POST /webhook/<instanceId>` to check one configured
+provider, or `POST /webhook` to check all of them. The response is HTTP 202.
+Requests respect provider backoff. The T3 catalog refresh shared by these
+checks is account-wide.
+
+```sh
+curl --request POST \
+  --header "Authorization: Bearer $(cat "$HOME/.config/t3-account-failover/window-webhook-token")" \
+  http://127.0.0.1:3030/webhook/codex
+```
+
+Check `codex-window` events in `service.log` for results. The webhook only
+binds to loopback. Use a TLS reverse proxy for remote delivery.
+
 ## Service and logs
 
 ```sh
@@ -133,6 +202,7 @@ Logs and recovery state are in `~/.local/state/t3-account-failover/`:
 - `service-error.log`: startup failures.
 - `state.json`: observed failures, account quarantines, and durable recovery IDs.
 - `health.json`: process ID, last completed poll, connection state, and last poll error.
+- `codex-windows.sqlite`: optional Codex window status and retry state.
 
 `service-status` shows the last successful check as well as the process state.
 Recovery is reported separately as `healthy`, `degraded`, or `blocked`. An
@@ -222,6 +292,7 @@ Upstream report and proposed fix:
 ```sh
 bun test
 bun run typecheck
+bun run test:windows
 bun run verify:live
 bun run replay:incident
 ```

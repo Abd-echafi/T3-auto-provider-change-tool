@@ -115,6 +115,8 @@ async function doctor(config: LocalConfig) {
 }
 
 async function watch(config: LocalConfig) {
+  const windows = !dryRun && !once ? config.codexWindows : null;
+
   const unlock = await acquireLock(join(stateDir, dryRun ? 'dry-run.lock' : 'watch.lock'));
   const abort = new AbortController();
   const stop = () => abort.abort();
@@ -122,10 +124,15 @@ async function watch(config: LocalConfig) {
   process.once('SIGTERM', stop);
   let client: T3Client | undefined;
   let watcher: Watcher | undefined;
+  let stopCodexWindows: (() => Promise<void>) | undefined;
   const health: Health = { pid: process.pid, startedAt: new Date().toISOString(), connected: false };
   try {
     const state = validateState(await readJson(statePath, newState()));
     if (includeExisting) state.startedAt = new Date(Date.now() - config.failureMaxAgeHours * 3_600_000).toISOString();
+    if (windows) {
+      const { startCodexWindows } = await import('@/windows/service.ts');
+      stopCodexWindows = await startCodexWindows({ ...config, codexWindows: windows }, stateDir, log);
+    }
     if (!dryRun) await writeJson(statePath, state);
     log({ event: 'started', dryRun, pollSeconds: config.pollSeconds, watchingSince: state.startedAt });
     while (!abort.signal.aborted) {
@@ -157,6 +164,7 @@ async function watch(config: LocalConfig) {
       catch (error) { if (!(error instanceof Error) || error.name !== 'AbortError') throw error; }
     }
   } finally {
+    await stopCodexWindows?.().catch(() => log({ event: 'codex-window-shutdown-error' }));
     await client?.close();
     if (!dryRun) await writeJson(healthPath, { ...health, connected: false, status: 'stopped', stoppedAt: new Date().toISOString() });
     await unlock();

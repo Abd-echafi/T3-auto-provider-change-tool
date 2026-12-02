@@ -12,6 +12,7 @@
   },
   "scripts": {
     "test": "bun test",
+    "test:windows": "bun test test/windows",
     "typecheck": "bun ./node_modules/typescript/bin/tsc --noEmit",
     "doctor": "bun bin/t3-failover.ts doctor",
     "start": "bun bin/t3-failover.ts watch",
@@ -21,6 +22,9 @@
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "drizzle-orm": "1.0.0-rc.6"
   },
   "packageManager": "bun@1.4.5"
 }

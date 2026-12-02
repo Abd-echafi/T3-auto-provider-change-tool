@@ -1,8 +1,17 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { ContinuationCommand, Failure, ModelSelection, ProviderSnapshot, RunSnapshot, ThreadProjection,
   ThreadSnapshot, UsageWindow } from './protocol.ts';
 
 export const SUPPORTED_DRIVERS = ['codex', 'antigravity'];
+
+export type WindowConfig = {
+  providerIds: string[];
+  webhookPort: number;
+  webhookTokenFile: string;
+  activateOnReset?: boolean;
+  codexBinary?: string;
+};
 
 export type Config = {
   accountOrder: string[];
@@ -16,6 +25,7 @@ export type Config = {
   maxSwitchesPerHour: number;
   unknownResetCooldownSeconds: number;
   writerReleaseWaitSeconds: number;
+  codexWindows: WindowConfig | null;
   t3Home?: string;
   t3Command?: string;
   pythonCommand?: string;
@@ -51,6 +61,7 @@ export const DEFAULTS: Config = {
   failureMaxAgeHours: 336, maxSwitchesPerHour: 4,
   unknownResetCooldownSeconds: 300,
   writerReleaseWaitSeconds: 300,
+  codexWindows: null,
 };
 
 export function newState(now = Date.now()): State {
@@ -75,6 +86,29 @@ export function validateConfig(input: Record<string, unknown>): Config {
     const value = config[key];
     if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
       throw new Error(`${key} must be an integer between ${min} and ${max}.`);
+    }
+  }
+  const windows = config.codexWindows;
+  if (windows !== null) {
+    if (!windows || typeof windows !== 'object' || Array.isArray(windows) ||
+        Object.keys(windows).some(key => !['providerIds', 'webhookPort', 'webhookTokenFile', 'activateOnReset', 'codexBinary'].includes(key))) {
+      throw new Error('codexWindows must contain providerIds, webhookPort, and webhookTokenFile.');
+    }
+    const { providerIds, webhookPort, webhookTokenFile, activateOnReset, codexBinary } = windows as Record<string, unknown>;
+    if (!Array.isArray(providerIds) || providerIds.length === 0 ||
+        providerIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) ||
+        new Set(providerIds).size !== providerIds.length) {
+      throw new Error('codexWindows.providerIds must contain unique T3 instance IDs.');
+    }
+    if (typeof webhookPort !== 'number' || !Number.isInteger(webhookPort) || webhookPort < 1 || webhookPort > 65535 ||
+        typeof webhookTokenFile !== 'string' || !isAbsolute(webhookTokenFile)) {
+      throw new Error('codexWindows requires a valid webhookPort and an absolute webhookTokenFile path.');
+    }
+    if (activateOnReset !== undefined && typeof activateOnReset !== 'boolean') {
+      throw new Error('codexWindows.activateOnReset must be a boolean.');
+    }
+    if (codexBinary !== undefined && (typeof codexBinary !== 'string' || !isAbsolute(codexBinary))) {
+      throw new Error('codexWindows.codexBinary must be an absolute path.');
     }
   }
   for (const key of ['t3Home', 't3Command', 'pythonCommand'] as const) {
