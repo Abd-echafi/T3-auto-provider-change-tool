@@ -5,7 +5,7 @@ limits and asks T3 to continue the same thread on the next eligible account of
 the same provider. It uses T3's guarded manual-continuation command and keeps
 the selected model, model options, and thread permissions.
 
-Checked against **T3 Code 0.1.9 through 0.1.11**, **Node 20.20.1**, and macOS's
+Checked against **T3 Code 0.1.9 through 0.1.11**, **Bun 1.4.5**, and macOS's
 `/usr/bin/python3` for advisory-lock inspection. This is an
 unofficial companion using orchestration protocol 2. **There is no app-version
 allowlist.** Any release that passes the required capability checks can connect.
@@ -14,17 +14,20 @@ Codex login files, or require OpenAI API keys.
 
 ## Setup
 
+Use Bun 1.4.5 or newer. The project uses Bun’s native WebSocket client and
+TypeScript 7.
+
 Keep T3 Code running and connect at least two accounts of the same provider.
 Download the tool:
 
 ```sh
 git clone https://github.com/Abd-echafi/T3-auto-provider-change-tool.git
 cd T3-auto-provider-change-tool
-npm ci
-node bin/t3-failover.mjs init
-node bin/t3-failover.mjs doctor
-node bin/t3-failover.mjs watch --dry-run --once
-node bin/t3-failover.mjs service-install
+bun install --frozen-lockfile
+bun bin/t3-failover.ts init
+bun bin/t3-failover.ts doctor
+bun bin/t3-failover.ts watch --dry-run --once
+bun bin/t3-failover.ts service-install
 ```
 
 `init` discovers enabled Codex and Antigravity accounts and saves each rotation
@@ -37,7 +40,7 @@ project directory in place while the service is installed.
 To run in a terminal instead:
 
 ```sh
-node bin/t3-failover.mjs watch
+bun bin/t3-failover.ts watch
 ```
 
 By default it handles failures **after its first real start**, across top-level
@@ -45,8 +48,8 @@ Codex and Antigravity threads in this T3 environment.
 To opt into recovering existing failures within the configured age window:
 
 ```sh
-node bin/t3-failover.mjs watch --dry-run --once --include-existing
-node bin/t3-failover.mjs watch --once --include-existing
+bun bin/t3-failover.ts watch --dry-run --once --include-existing
+bun bin/t3-failover.ts watch --once --include-existing
 ```
 
 Stop the service before running a second live watcher. A process lock prevents
@@ -119,8 +122,8 @@ live T3 state without sending recovery commands or updating recovery history.
 ## Service and logs
 
 ```sh
-node bin/t3-failover.mjs service-status
-node bin/t3-failover.mjs service-uninstall
+bun bin/t3-failover.ts service-status
+bun bin/t3-failover.ts service-uninstall
 ```
 
 The LaunchAgent is `~/Library/LaunchAgents/local.t3-account-failover.plist`.
@@ -217,9 +220,10 @@ Upstream report and proposed fix:
 ## Validation
 
 ```sh
-npm test
-npm run verify:live
-npm run replay:incident
+bun test
+bun run typecheck
+bun run verify:live
+bun run replay:incident
 ```
 
 The automated suite exercises quota selection, stale snapshots, account

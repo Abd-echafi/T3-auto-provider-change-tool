@@ -2,12 +2,12 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-export async function readJson(path, fallback) {
+export async function readJson<T>(path: string, fallback?: T): Promise<T> {
   try { return JSON.parse(await readFile(path, 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT' && fallback !== undefined) return fallback; throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT' && fallback !== undefined) return fallback; throw error; }
 }
 
-export async function writeJson(path, value) {
+export async function writeJson(path: string, value: unknown) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
@@ -18,7 +18,7 @@ export async function writeJson(path, value) {
   } finally { await rm(temp, { force: true }); }
 }
 
-export async function acquireLock(path) {
+export async function acquireLock(path: string) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   // Serialize stale-lock reclamation, so two restart attempts cannot unlink
   // a lock the other process has just acquired. Fail closed if this tiny guard
@@ -26,7 +26,7 @@ export async function acquireLock(path) {
   const guard = `${path}.guard`;
   try { await mkdir(guard, { mode: 0o700 }); }
   catch (error) {
-    if (error.code === 'EEXIST') throw new Error(`Another watcher is acquiring the lock. If no watcher is running, remove ${guard}.`);
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`Another watcher is acquiring the lock. If no watcher is running, remove ${guard}.`);
     throw error;
   }
   try {
@@ -37,12 +37,12 @@ export async function acquireLock(path) {
       await handle.close();
       return () => rm(path, { force: true });
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const pid = Number(await readFile(path, 'utf8'));
       if (!Number.isInteger(pid) || pid <= 0) throw new Error(`Invalid lock file: ${path}`);
       try { process.kill(pid, 0); }
       catch (err) {
-        if (err.code === 'ESRCH') { await rm(path); continue; }
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') { await rm(path); continue; }
         throw err;
       }
       throw new Error(`A failover watcher is already running (PID ${pid}).`);
