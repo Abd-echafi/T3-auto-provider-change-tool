@@ -5,7 +5,7 @@ limits and asks T3 to continue the same thread on the next eligible account of
 the same provider. It uses T3's guarded manual-continuation command and keeps
 the selected model, model options, and thread permissions.
 
-Checked against **T3 Code 0.1.9 through 0.1.11**, **Node 20.20.1**, and macOS's
+Checked against **T3 Code 0.1.9 through 0.1.11**, **Bun 1.4.5**, and macOS's
 `/usr/bin/python3` for advisory-lock inspection. This is an
 unofficial companion using orchestration protocol 2. **There is no app-version
 allowlist.** Any release that passes the required capability checks can connect.
@@ -14,17 +14,20 @@ Codex login files, or require OpenAI API keys.
 
 ## Setup
 
+Use Bun 1.4.5 or newer. The project uses Bun’s native WebSocket client and
+TypeScript 7.
+
 Keep T3 Code running and connect at least two accounts of the same provider.
 Download the tool:
 
 ```sh
 git clone https://github.com/Abd-echafi/T3-auto-provider-change-tool.git
 cd T3-auto-provider-change-tool
-npm ci
-node bin/t3-failover.mjs init
-node bin/t3-failover.mjs doctor
-node bin/t3-failover.mjs watch --dry-run --once
-node bin/t3-failover.mjs service-install
+bun install --frozen-lockfile
+bun bin/t3-failover.ts init
+bun bin/t3-failover.ts doctor
+bun bin/t3-failover.ts watch --dry-run --once
+bun bin/t3-failover.ts service-install
 ```
 
 `init` discovers enabled Codex and Antigravity accounts and saves each rotation
@@ -37,7 +40,7 @@ project directory in place while the service is installed.
 To run in a terminal instead:
 
 ```sh
-node bin/t3-failover.mjs watch
+bun bin/t3-failover.ts watch
 ```
 
 By default it handles failures **after its first real start**, across top-level
@@ -45,8 +48,8 @@ Codex and Antigravity threads in this T3 environment.
 To opt into recovering existing failures within the configured age window:
 
 ```sh
-node bin/t3-failover.mjs watch --dry-run --once --include-existing
-node bin/t3-failover.mjs watch --once --include-existing
+bun bin/t3-failover.ts watch --dry-run --once --include-existing
+bun bin/t3-failover.ts watch --once --include-existing
 ```
 
 Stop the service before running a second live watcher. A process lock prevents
@@ -116,11 +119,81 @@ Project and thread filters are combined when both are supplied.
 live T3 state without sending recovery commands or updating recovery history.
 `pythonCommand` optionally overrides the Python executable used for lock probes.
 
+## Codex five-hour window activation
+
+The optional monitor checks each selected T3 Codex account once a minute.
+Enable `activateOnReset` to send one `Hello` via the supported Codex App
+Server after a previously observed five-hour window resets. The monitor
+requires a fresh post-reset report with zero five-hour usage and weekly
+quota remaining. It checks account identity and included quota again via
+the matching T3 Codex profile before submitting an ephemeral turn. If Codex
+reports a full five hours remaining, two reads must show the reset timestamp
+moving forward with the clock before a send is eligible.
+
+Activation is best effort. Another client can start the window between the
+final quota read and the send. SQLite saves the previously observed reset
+and claims one attempt per account and reset before submitting the turn.
+Aliases for the same Codex account and workspace share that claim. A
+disconnect or error after claiming does not cause a resend. The monitor
+logs `countdown-verified` when a later check observes the new countdown.
+A fixed future reset timestamp blocks a send, even at zero usage.
+
+Install Bun, run `bun install --frozen-lockfile`, and create a private token
+file. Use an absolute path for the token file in the config.
+
+```sh
+umask 077
+openssl rand -hex 32 > "$HOME/.config/t3-account-failover/window-webhook-token"
+```
+
+Add this entry to the existing `config.json`, using the instance IDs shown by
+`doctor`. Remove an ID or disable the provider in T3 to stop monitoring that
+instance. Set `codexWindows` to `null` to turn the feature off.
+
+```json
+{
+  "codexWindows": {
+    "providerIds": ["codex", "codex_codex_2"],
+    "webhookPort": 3030,
+    "webhookTokenFile": "/absolute/path/to/window-webhook-token",
+    "activateOnReset": true,
+    "codexBinary": "/absolute/path/to/codex"
+  }
+}
+```
+
+Omit `activateOnReset` or set it to `false` for monitoring only. You can omit
+`codexBinary` if `codex` is already on the watcher's PATH. The monitor
+uses each account's configured shadow home when present.
+
+Run `bun bin/t3-failover.ts watch` to run both features in the foreground.
+For continuous operation on macOS, use
+`bun bin/t3-failover.ts service-install` so the LaunchAgent uses Bun.
+After upgrading an existing installation to the TypeScript entry point, run
+`service-uninstall` followed by `service-install`. Both use Bun and preserve
+the config and state. T3 must be running
+and the Mac must be awake. Dry runs and one-shot failover checks skip the
+monitor.
+
+Send an authenticated `POST /webhook/<instanceId>` to check one configured
+provider, or `POST /webhook` to check all of them. The response is HTTP 202.
+Requests respect provider backoff. The T3 catalog refresh shared by these
+checks is account-wide.
+
+```sh
+curl --request POST \
+  --header "Authorization: Bearer $(cat "$HOME/.config/t3-account-failover/window-webhook-token")" \
+  http://127.0.0.1:3030/webhook/codex
+```
+
+Check `codex-window` events in `service.log` for results. The webhook only
+binds to loopback. Use a TLS reverse proxy for remote delivery.
+
 ## Service and logs
 
 ```sh
-node bin/t3-failover.mjs service-status
-node bin/t3-failover.mjs service-uninstall
+bun bin/t3-failover.ts service-status
+bun bin/t3-failover.ts service-uninstall
 ```
 
 The LaunchAgent is `~/Library/LaunchAgents/local.t3-account-failover.plist`.
@@ -130,6 +203,7 @@ Logs and recovery state are in `~/.local/state/t3-account-failover/`:
 - `service-error.log`: startup failures.
 - `state.json`: observed failures, account quarantines, and durable recovery IDs.
 - `health.json`: process ID, last completed poll, connection state, and last poll error.
+- `codex-windows.sqlite`: optional Codex window status and retry state.
 
 `service-status` shows the last successful check as well as the process state.
 Recovery is reported separately as `healthy`, `degraded`, or `blocked`. An
@@ -217,9 +291,11 @@ Upstream report and proposed fix:
 ## Validation
 
 ```sh
-npm test
-npm run verify:live
-npm run replay:incident
+bun test
+bun run typecheck
+bun run test:windows
+bun run verify:live
+bun run replay:incident
 ```
 
 The automated suite exercises quota selection, stale snapshots, account

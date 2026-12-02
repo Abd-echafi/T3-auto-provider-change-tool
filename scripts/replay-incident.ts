@@ -7,17 +7,20 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { T3Client } from '../src/t3-client.mjs';
-import { validateConfig } from '../src/policy.mjs';
-import { Watcher } from '../src/watcher.mjs';
+import { T3Client } from '@/t3-client.ts';
+import { validateConfig, type State } from '@/policy.ts';
+import { Watcher } from '@/watcher.ts';
+import type { ContinuationCommand, LogEntry, MessageMetadata, ModelSelection, RunSnapshot, ThreadProjection, TurnItem } from '@/protocol.ts';
 
 const config = validateConfig(JSON.parse(await readFile(join(homedir(), '.config/t3-account-failover/config.json'), 'utf8')));
-const state = JSON.parse(await readFile(join(homedir(), '.local/state/t3-account-failover/state.json'), 'utf8'));
+const state: State = JSON.parse(await readFile(join(homedir(), '.local/state/t3-account-failover/state.json'), 'utf8'));
 const incident = Object.values(state.cooldowns).sort((a, b) => b.observedAt - a.observedAt)[0];
 assert.ok(incident, 'No recorded incident is available for replay.');
 const threadId = /^run:thread:([^:]+):ordinal:\d+$/.exec(incident.runId)?.[1];
 assert.ok(threadId, 'Unrecognized recorded run ID.');
-const reader = await new T3Client(config).connect();
+const { t3Home, t3Command } = config;
+assert.ok(t3Home && t3Command, 'T3 home and command are required for replay.');
+const reader = await new T3Client({ ...config, t3Home, t3Command }).connect();
 try {
   const liveConfig = await reader.getConfig();
   const snapshot = await reader.getProjection(threadId);
@@ -25,9 +28,13 @@ try {
   // historical records through SQLite's read-only mode; never edit the DB.
   const { stdout } = await promisify(execFile)(config.pythonCommand ?? '/usr/bin/python3', [
     fileURLToPath(new URL('./read-incident.py', import.meta.url)),
-    join(config.t3Home, 'userdata/statev2.sqlite'), incident.runId,
+    join(t3Home, 'userdata/statev2.sqlite'), incident.runId,
   ], { timeout: 10_000, maxBuffer: 100_000 });
-  const recorded = JSON.parse(stdout);
+  const recorded: {
+    run?: RunSnapshot & { providerInstanceId: string; modelSelection: ModelSelection };
+    errors: TurnItem[];
+    message: MessageMetadata;
+  } = JSON.parse(stdout);
   const sourceRun = recorded.run;
   assert.ok(sourceRun, 'The stopped run is no longer available.');
   assert.ok(Array.isArray(sourceRun.modelSelection.options), 'Expected real T3 option-list data.');
@@ -38,18 +45,20 @@ try {
     snoozedUntil: null, pendingBackgroundTasks: [], pendingRuntimeRequest: null };
   const shell = { ...original, latestRunId: sourceRun.id, latestRunCompletedAt: sourceRun.completedAt,
     activeRunId: null, status: 'failed', lastErrorClass: 'usage_limit' };
-  const projection = { ...snapshot, thread: original,
+  const projection: ThreadProjection = { ...snapshot, thread: original,
     runs: [sourceRun], turnItems: recorded.errors, messages: [recorded.message], runtimeRequests: [] };
   // Reset only the in-memory copy; never rewrite the actual service history.
   state.attempts = {};
-  const dispatched = [], releases = [], logs = [];
+  const dispatched: ContinuationCommand[] = [];
+  const releases: [string, string][] = [];
+  const logs: LogEntry[] = [];
   let held = true;
   const simulated = {
     refreshProviders: async () => {}, getConfig: async () => liveConfig,
     getShell: async () => ({ threads: [structuredClone(shell)] }),
     getProjection: async () => structuredClone(projection),
-    releaseWriter: async (...args) => { releases.push(args); return { outcome: 'shared' }; },
-    dispatch: async command => { dispatched.push(structuredClone(command)); },
+    releaseWriter: async (...args: [string, string]) => { releases.push(args); return { outcome: 'shared' }; },
+    dispatch: async (command: ContinuationCommand) => { dispatched.push(structuredClone(command)); },
   };
   const watcher = new Watcher({ client: simulated, config, state, save: async () => {}, log: event => logs.push(event),
     writerGuard: { probe: async () => ({ status: held ? 'held' : 'free' }) } });

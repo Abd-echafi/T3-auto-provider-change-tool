@@ -1,14 +1,14 @@
-import test from 'node:test';
+import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WriterGuard } from '../src/writer-guard.mjs';
+import { WriterGuard } from '@/writer-guard.ts';
 
 const nativeId = '01a1e000-1234-7234-8234-123456789abc';
-function input(home) {
+function input(home: string) {
   return {
     projection: { thread: { activeProviderThreadId: 'provider-thread-1' }, providerThreads: [
       { id: 'provider-thread-1', nativeThreadRef: { nativeId } },

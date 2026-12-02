@@ -1,16 +1,49 @@
-import { SUPPORTED_DRIVERS, shellEligible, blockedRun, observeFailure, pickAccount, makeCommand, accountReason, accountDiagnostics } from './policy.mjs';
-import { RpcError } from './t3-client.mjs';
-import { WriterGuard } from './writer-guard.mjs';
+import { SUPPORTED_DRIVERS, shellEligible, blockedRun, observeFailure, pickAccount, makeCommand, accountReason, accountDiagnostics } from './policy.ts';
+import { RpcError, type T3Client } from './t3-client.ts';
+import type { Attempt, Config, State } from './policy.ts';
+import type { LogEntry, ProviderSnapshot, ThreadProjection, ThreadSnapshot } from './protocol.ts';
+import { WriterGuard } from './writer-guard.ts';
+
+type WatcherClient = Pick<T3Client, 'getConfig' | 'getShell' | 'getProjection' | 'refreshProviders' | 'releaseWriter' | 'dispatch'> &
+  { compatibility?: { refreshedAt?: string } | null };
+
+type WatcherOptions = {
+  client: WatcherClient;
+  config: Config;
+  state: State;
+  save(state: State): Promise<void>;
+  log(entry: LogEntry): void;
+  dryRun?: boolean;
+  now?: () => number;
+  writerGuard?: Pick<WriterGuard, 'probe'>;
+};
 
 export class Watcher {
+  private readonly client: WatcherClient;
+  private readonly config: Config;
+  private readonly state: State;
+  private readonly save: WatcherOptions['save'];
+  private readonly log: WatcherOptions['log'];
+  private readonly dryRun: boolean;
+  private readonly now: () => number;
+  private readonly writerGuard: Pick<WriterGuard, 'probe'>;
+  private lastRefresh: number;
+  private readonly notices = new Map<string, string>();
+
   constructor({ client, config, state, save, log, dryRun = false, now = Date.now,
-    writerGuard = new WriterGuard(config.pythonCommand) }) {
-    Object.assign(this, { client, config, state, save, log, dryRun, now, writerGuard });
-    this.lastRefresh = Date.parse(client.compatibility?.refreshedAt) || -Infinity;
-    this.notices = new Map();
+    writerGuard = new WriterGuard(config.pythonCommand) }: WatcherOptions) {
+    this.client = client;
+    this.config = config;
+    this.state = state;
+    this.save = save;
+    this.log = log;
+    this.dryRun = dryRun;
+    this.now = now;
+    this.writerGuard = writerGuard;
+    this.lastRefresh = Date.parse(client.compatibility?.refreshedAt ?? '') || -Infinity;
   }
 
-  async confirmContinuations(threads) {
+  async confirmContinuations(threads: ThreadSnapshot[]) {
     for (const attempt of Object.values(this.state.attempts)) {
       if (attempt.status !== 'accepted' || !attempt.command?.messageId) continue;
       const shell = threads.find(t => t.id === attempt.threadId);
@@ -39,7 +72,7 @@ export class Watcher {
     }
   }
 
-  async checkWriter(attempt, projection, shell, source) {
+  async checkWriter(attempt: Attempt, projection: ThreadProjection, shell: ThreadSnapshot, source: ProviderSnapshot) {
     const lock = await this.writerGuard.probe(projection, source);
     if (lock.status === 'unknown') {
       this.notice(shell.id, `Cannot verify writer release: ${lock.reason}.`);
@@ -75,7 +108,7 @@ export class Watcher {
     return waitMs < 10_000 ? 'retry-soon' : 'blocked';
   }
 
-  notice(threadId, reason, details = {}) {
+  notice(threadId: string, reason: string, details: Record<string, unknown> = {}) {
     const signature = JSON.stringify({ reason, ...details });
     if (this.notices.get(threadId) === signature) return;
     this.notices.set(threadId, signature);
@@ -96,7 +129,7 @@ export class Watcher {
     await this.confirmContinuations(threads);
     for (const shell of threads) {
       const source = config.providers.find(p => p.instanceId === shell.providerInstanceId);
-      if (!SUPPORTED_DRIVERS.includes(source?.driver) || !shellEligible(shell, this.config, this.state, now, source.driver)) continue;
+      if (!source || !SUPPORTED_DRIVERS.includes(source.driver) || !shellEligible(shell, this.config, this.state, now, source.driver)) continue;
       const projection = await this.client.getProjection(shell.id);
       const blocked = blockedRun(projection, shell);
       if (!blocked) {

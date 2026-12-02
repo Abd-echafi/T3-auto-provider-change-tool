@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import { homedir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,11 +6,24 @@ import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { T3Client, CompatibilityError } from '../src/t3-client.mjs';
-import { ORCHESTRATION_PROTOCOL } from '../src/compatibility.mjs';
-import { DEFAULTS, SUPPORTED_DRIVERS, newState, validateConfig } from '../src/policy.mjs';
-import { acquireLock, readJson, writeJson } from '../src/store.mjs';
-import { Watcher } from '../src/watcher.mjs';
+import { T3Client, CompatibilityError, type T3Connection } from '@/t3-client.ts';
+import { ORCHESTRATION_PROTOCOL } from '@/compatibility.ts';
+import { DEFAULTS, SUPPORTED_DRIVERS, newState, validateConfig, type Config, type State } from '@/policy.ts';
+import { acquireLock, readJson, writeJson } from '@/store.ts';
+import { Watcher } from '@/watcher.ts';
+import type { Compatibility, LogEntry } from '@/protocol.ts';
+
+type LocalConfig = Config & T3Connection;
+type Health = {
+  pid: number;
+  startedAt: string;
+  connected: boolean;
+  serverVersion?: string;
+  lastSuccessfulPollAt?: string;
+  error?: string | null;
+  status?: 'healthy' | 'blocked' | 'degraded' | 'stopped';
+  compatibility?: Compatibility | null;
+};
 
 const execute = promisify(execFile);
 const args = process.argv.slice(2);
@@ -31,17 +44,23 @@ for (let i = 0; i < args.length; i++) {
 }
 const statePath = join(stateDir, 'state.json');
 const healthPath = join(stateDir, 'health.json');
-const log = record => console.log(JSON.stringify({ at: new Date().toISOString(), ...record }));
+const log = (record: LogEntry) => console.log(JSON.stringify({ at: new Date().toISOString(), ...record }));
 
-async function loadConfig() {
-  const input = await readJson(configPath, {});
-  return validateConfig({ ...input,
+async function loadConfig(): Promise<LocalConfig> {
+  const input = await readJson<Record<string, unknown>>(configPath, {});
+  const config = validateConfig({
+    ...input,
     t3Home: input.t3Home ?? process.env.T3CODE_HOME ?? join(homedir(), '.t3'),
     t3Command: input.t3Command ?? join(homedir(), '.t3/bin/t3'),
   });
+  return {
+    ...config,
+    t3Home: config.t3Home ?? process.env.T3CODE_HOME ?? join(homedir(), '.t3'),
+    t3Command: config.t3Command ?? join(homedir(), '.t3/bin/t3'),
+  };
 }
 
-function validateState(state) {
+function validateState(state: State) {
   if (state.version !== 1 || !Number.isFinite(Date.parse(state.startedAt)) ||
       !state.observedFailures || typeof state.observedFailures !== 'object' || Array.isArray(state.observedFailures) ||
       !state.cooldowns || typeof state.cooldowns !== 'object' || Array.isArray(state.cooldowns) ||
@@ -51,9 +70,9 @@ function validateState(state) {
   return state;
 }
 
-async function init(config) {
+async function init(config: LocalConfig) {
   try { await readFile(configPath); throw new Error(`Config already exists: ${configPath}`); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const client = await new T3Client(config).connect();
   try {
     const { providers } = await client.getConfig();
@@ -69,7 +88,7 @@ async function init(config) {
   } finally { await client.close(); }
 }
 
-async function doctor(config) {
+async function doctor(config: LocalConfig) {
   const client = await new T3Client(config).connect();
   try {
     await client.refreshProviders();
@@ -78,7 +97,7 @@ async function doctor(config) {
     console.log(`Connected to T3 ${client.version}. ${shell.threads.length} active threads.`);
     for (const p of providers.filter(p => SUPPORTED_DRIVERS.includes(p.driver) && p.enabled)) {
       const limits = p.usageLimits;
-      const age = Date.now() - Date.parse(limits?.checkedAt);
+      const age = Date.now() - Date.parse(limits?.checkedAt ?? '');
       const quota = limits?.unavailable ? 'usage unavailable' : age > config.usageMaxAgeSeconds * 1000
         ? 'usage snapshot is stale'
         : limits?.windows?.map(w => `${w.label}: ${100 - w.usedPercent}% left`).join(', ') || 'usage unavailable';
@@ -90,28 +109,36 @@ async function doctor(config) {
     const conflicts = shell.threads.filter(t => /another Codex client|already has an active writer/i.test(t.lastError ?? ''));
     if (conflicts.length) console.log(`${conflicts.length} existing thread(s) report a writer conflict. Existing manual-switch failures are not automatically replayed.`);
     console.log(`Compatibility: orchestration protocol ${ORCHESTRATION_PROTOCOL}; app release number does not restrict connection.`);
-    console.log(`Passed checks: ${client.compatibility.checks.join(', ')}.`);
+    console.log(`Passed checks: ${client.compatibility?.checks.join(', ')}.`);
     console.log('Credentials remain in memory; Codex login files are never opened.');
   } finally { await client.close(); }
 }
 
-async function watch(config) {
+async function watch(config: LocalConfig) {
+  const windows = !dryRun && !once ? config.codexWindows : null;
+
   const unlock = await acquireLock(join(stateDir, dryRun ? 'dry-run.lock' : 'watch.lock'));
   const abort = new AbortController();
   const stop = () => abort.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  let client, watcher;
-  const health = { pid: process.pid, startedAt: new Date().toISOString(), connected: false };
+  let client: T3Client | undefined;
+  let watcher: Watcher | undefined;
+  let stopCodexWindows: (() => Promise<void>) | undefined;
+  const health: Health = { pid: process.pid, startedAt: new Date().toISOString(), connected: false };
   try {
     const state = validateState(await readJson(statePath, newState()));
     if (includeExisting) state.startedAt = new Date(Date.now() - config.failureMaxAgeHours * 3_600_000).toISOString();
+    if (windows) {
+      const { startCodexWindows } = await import('@/windows/service.ts');
+      stopCodexWindows = await startCodexWindows({ ...config, codexWindows: windows }, stateDir, log);
+    }
     if (!dryRun) await writeJson(statePath, state);
     log({ event: 'started', dryRun, pollSeconds: config.pollSeconds, watchingSince: state.startedAt });
     while (!abort.signal.aborted) {
       let nextPollMs = config.pollSeconds * 1000;
       try {
-        if (!client?.connected || !await client.runtimeUnchanged()) {
+        if (!watcher || !client?.connected || !await client.runtimeUnchanged()) {
           await client?.close();
           client = new T3Client({ ...config, writable: !dryRun });
           await client.connect();
@@ -125,17 +152,19 @@ async function watch(config) {
         if (!dryRun) await writeJson(healthPath, health);
         if (once) break;
       } catch (error) {
-        log({ event: 'error', message: error.message });
-        Object.assign(health, { connected: client?.connected ?? false, error: error.message,
+        const message = error instanceof Error ? error.message : String(error);
+        log({ event: 'error', message });
+        Object.assign(health, { connected: client?.connected ?? false, error: message,
           status: error instanceof CompatibilityError ? 'blocked' : 'degraded',
           compatibility: client?.compatibility ?? null });
         if (!dryRun) await writeJson(healthPath, health);
         if (once) throw error;
       }
       try { await sleep(nextPollMs, undefined, { signal: abort.signal }); }
-      catch (error) { if (error.name !== 'AbortError') throw error; }
+      catch (error) { if (!(error instanceof Error) || error.name !== 'AbortError') throw error; }
     }
   } finally {
+    await stopCodexWindows?.().catch(() => log({ event: 'codex-window-shutdown-error' }));
     await client?.close();
     if (!dryRun) await writeJson(healthPath, { ...health, connected: false, status: 'stopped', stoppedAt: new Date().toISOString() });
     await unlock();
@@ -147,7 +176,8 @@ async function watch(config) {
 const label = 'local.t3-account-failover';
 const plistPath = join(homedir(), `Library/LaunchAgents/${label}.plist`);
 const domain = `gui/${process.getuid?.()}`;
-const xml = value => String(value).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c]);
+const xmlEntities: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' };
+const xml = (value: string) => value.replace(/[<>&"']/g, c => xmlEntities[c]);
 
 async function service() {
   if (process.platform !== 'darwin') throw new Error('The service command currently supports macOS only. Use watch with your service manager elsewhere.');
@@ -155,12 +185,12 @@ async function service() {
     try {
       const { stdout } = await execute('/bin/launchctl', ['print', `${domain}/${label}`]);
       console.log(stdout.split('\n').filter(l => /^\s*(state|pid|last exit code|runs) =/.test(l)).join('\n').trim());
-      const health = await readJson(healthPath, null);
+      const health = await readJson<Health | null>(healthPath, null);
       const pid = Number(/^\s*pid = (\d+)/m.exec(stdout)?.[1]);
       if (health?.pid === pid) {
         console.log(`Recovery: ${health.status ?? (health.error ? 'degraded' : 'unknown')}`);
         if (health.compatibility?.ready) console.log(`Compatibility: protocol ${health.compatibility.protocol}, checked ${health.compatibility.checkedAt}`);
-        const checked = Date.parse(health.lastSuccessfulPollAt);
+        const checked = Date.parse(health.lastSuccessfulPollAt ?? '');
         console.log(Number.isFinite(checked)
           ? `Last successful check: ${health.lastSuccessfulPollAt} (${Math.max(0, Math.round((Date.now() - checked) / 1000))} seconds ago)`
           : 'No successful check recorded for this process yet.');
@@ -177,7 +207,8 @@ async function service() {
   }
   // Installation is an explicit CLI action. Never replace an existing service silently.
   try { await readFile(plistPath); throw new Error('Service is already installed. Uninstall it first to change its configuration.'); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  await loadConfig();
   await mkdir(dirname(plistPath), { recursive: true });
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const argv = [process.execPath, fileURLToPath(import.meta.url), 'watch', '--config', configPath, '--state-dir', stateDir];
@@ -202,7 +233,7 @@ async function service() {
     } catch (error) {
       // Immediately after bootout, launchd can still be reaping the old job
       // and transiently reject bootstrap with EIO (5).
-      if (error.code !== 5 || attempt === 4) break;
+      if ((error as { code?: string | number }).code !== 5 || attempt === 4) break;
       await sleep(250 * (attempt + 1));
     }
   }
@@ -240,4 +271,4 @@ All top-level Codex and Antigravity threads are watched; set projectIds or threa
   return watch(config);
 }
 
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
